@@ -14,6 +14,8 @@ import config
 
 log = logging.getLogger(__name__)
 
+DARK = discord.Colour(0x2B2D31)
+
 
 def calc_level(xp: int) -> int:
     return int(0.1 * (xp ** 0.5))
@@ -56,16 +58,46 @@ class Leveling(commands.Cog):
         if new_level <= old_level:
             return
 
-        try:
-            await message.channel.send(
-                f"🎉 {message.author.mention} reached **level {new_level}**!"
-            )
-        except discord.HTTPException:
-            pass
-        await self._grant_rewards(message.author, new_level)
+        unlocked = await self._grant_rewards(message.author, new_level)
+        await self._send_level_up_embed(message.author, new_level, new_xp, unlocked)
 
-    async def _grant_rewards(self, member: discord.Member, level: int) -> None:
+    async def _send_level_up_embed(
+        self,
+        member: discord.Member,
+        new_level: int,
+        total_xp: int,
+        unlocked_role: Optional[discord.Role],
+    ) -> None:
+        if not config.WELCOME_CHANNEL_ID:
+            return
         guild = member.guild
+        channel = guild.get_channel(config.WELCOME_CHANNEL_ID)
+        if not isinstance(channel, discord.abc.Messageable):
+            log.warning("WELCOME_CHANNEL_ID %s is not a valid channel", config.WELCOME_CHANNEL_ID)
+            return
+
+        desc = f"### Level Up, {member.mention}!\nYou reached **Level {new_level}**."
+        if unlocked_role is not None:
+            desc += f"\nUnlocked role: {unlocked_role.mention}"
+
+        embed = discord.Embed(
+            description=desc,
+            colour=DARK,
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.add_field(name="Total XP", value=f"{total_xp:,}", inline=True)
+        embed.add_field(name="Next Level", value=f"{xp_for_level(new_level + 1):,} XP", inline=True)
+        embed.set_footer(text=guild.name, icon_url=guild.icon.url if guild.icon else None)
+
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException:
+            log.exception("Failed to send level-up embed")
+
+    async def _grant_rewards(self, member: discord.Member, level: int) -> Optional[discord.Role]:
+        guild = member.guild
+        newly_unlocked: Optional[discord.Role] = None
         for reward_level, role_id in sorted(config.LEVEL_ROLE_REWARDS.items()):
             if reward_level > level:
                 continue
@@ -77,8 +109,11 @@ class Leveling(commands.Cog):
                 continue
             try:
                 await member.add_roles(role, reason=f"Reached level {reward_level}")
+                if reward_level == level:
+                    newly_unlocked = role
             except discord.HTTPException:
                 log.exception("Failed to grant level reward")
+        return newly_unlocked
 
     @app_commands.command(name="rank", description="Show your XP, level and rank.")
     @app_commands.guild_only()
@@ -104,7 +139,7 @@ class Leveling(commands.Cog):
 
         embed = discord.Embed(
             title=f"{target.display_name}'s rank",
-            colour=discord.Colour(0x2B2D31),
+            colour=DARK,
         )
         embed.set_thumbnail(url=target.display_avatar.url)
         embed.add_field(name="Level", value=str(level), inline=True)

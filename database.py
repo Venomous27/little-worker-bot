@@ -1,7 +1,8 @@
-"""Async SQLite storage for leveling XP and role mappings."""
+"""Async SQLite storage for leveling XP, role mappings, and bridge message links."""
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from typing import Optional
 
@@ -44,6 +45,14 @@ CREATE TABLE IF NOT EXISTS bridge_links (
     name                TEXT    NOT NULL,
     discord_webhook_url TEXT    NOT NULL,
     fluxer_webhook_url  TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bridge_messages (
+    direction          TEXT    NOT NULL, -- 'd2f' or 'f2d'
+    source_message_id  TEXT    NOT NULL,
+    discord_channel_id INTEGER NOT NULL,
+    target_message_ids TEXT    NOT NULL, -- JSON list of webhook message IDs
+    PRIMARY KEY (direction, source_message_id)
 );
 """
 
@@ -206,5 +215,52 @@ class Database:
         async with self._lock:
             await self.conn.execute(
                 "DELETE FROM bridge_links WHERE discord_channel_id = ?", (discord_channel_id,)
+            )
+            await self.conn.execute(
+                "DELETE FROM bridge_messages WHERE discord_channel_id = ?", (discord_channel_id,)
+            )
+            await self.conn.commit()
+
+    async def save_bridge_message(
+        self,
+        direction: str,
+        source_message_id: str,
+        discord_channel_id: int,
+        target_message_ids: list[str],
+    ) -> None:
+        if not target_message_ids:
+            return
+        async with self._lock:
+            await self.conn.execute(
+                "INSERT OR REPLACE INTO bridge_messages "
+                "(direction, source_message_id, discord_channel_id, target_message_ids) "
+                "VALUES (?, ?, ?, ?)",
+                (direction, str(source_message_id), discord_channel_id, json.dumps(target_message_ids)),
+            )
+            # Keep only the 5,000 most recent bridged messages to prevent unbounded growth
+            await self.conn.execute(
+                "DELETE FROM bridge_messages WHERE rowid NOT IN "
+                "(SELECT rowid FROM bridge_messages ORDER BY rowid DESC LIMIT 5000)"
+            )
+            await self.conn.commit()
+
+    async def get_bridge_message(
+        self, direction: str, source_message_id: str
+    ) -> Optional[tuple[int, list[str]]]:
+        async with self.conn.execute(
+            "SELECT discord_channel_id, target_message_ids FROM bridge_messages "
+            "WHERE direction = ? AND source_message_id = ?",
+            (direction, str(source_message_id)),
+        ) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return None
+        return row["discord_channel_id"], json.loads(row["target_message_ids"])
+
+    async def delete_bridge_message(self, direction: str, source_message_id: str) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "DELETE FROM bridge_messages WHERE direction = ? AND source_message_id = ?",
+                (direction, str(source_message_id)),
             )
             await self.conn.commit()
