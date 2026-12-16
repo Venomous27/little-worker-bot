@@ -2,8 +2,8 @@
 
 Features:
   * Auto-matches & creates public text channels by name
-  * Two-way messages, attachments, embeds, and reply quotes
-  * Bridges this bot's own embeds (welcome, level-up, custom embeds) to Fluxer
+  * Two-way messages, attachments, embeds (as Markdown), and reply quotes
+  * Bridges this bot's own embeds (welcome, level-up, /rank, custom embeds) to Fluxer
   * Two-way message edits and deletions
   * Two-way typing indicators
   * Loop prevention (ignores webhooks and other bots)
@@ -74,6 +74,24 @@ def _format_reply_quote(author_name: str, text: str) -> str:
     return f"> **{author_name}**: {snippet}\n"
 
 
+def _embeds_to_markdown(embeds: list[dict[str, Any]]) -> str:
+    blocks: list[str] = []
+    for emb in embeds:
+        lines: list[str] = []
+        if emb.get("title"):
+            lines.append(f"**{emb['title']}**")
+        if emb.get("description"):
+            lines.append(emb["description"])
+        for field in emb.get("fields") or []:
+            name = field.get("name", "")
+            val = field.get("value", "")
+            if name or val:
+                lines.append(f"**{name}:** {val}")
+        if lines:
+            blocks.append("\n".join(f"> {line}" for line in "\n".join(lines).splitlines()))
+    return "\n\n".join(blocks)
+
+
 def _chunk(text: str, limit: int = MAX_CONTENT) -> list[str]:
     chunks: list[str] = []
     while len(text) > limit:
@@ -96,26 +114,24 @@ def build_payloads(
     embeds: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     body = content.strip()
+    if embeds:
+        embed_text = _embeds_to_markdown(embeds)
+        if embed_text:
+            body = (body + "\n" if body else "") + embed_text
     if attachment_urls:
         body = (body + "\n" if body else "") + "\n".join(attachment_urls)
     if reply_quote:
         body = reply_quote + body
-
-    clean_embeds = (embeds or [])[:10]
-    if not body and not clean_embeds:
+    if not body:
         return []
 
-    pieces = _chunk(body) if body else [""]
     payloads = []
-    for idx, piece in enumerate(pieces):
+    for piece in _chunk(body):
         payload: dict[str, Any] = {
+            "content": piece,
             "username": _clean_username(username),
             "allowed_mentions": {"parse": []},
         }
-        if piece:
-            payload["content"] = piece
-        if idx == len(pieces) - 1 and clean_embeds:
-            payload["embeds"] = clean_embeds
         if avatar_url:
             payload["avatar_url"] = avatar_url
         payloads.append(payload)
@@ -701,7 +717,6 @@ class Bridge(commands.Cog):
         target_msg_id: str,
         new_content: str,
         label: str,
-        embeds: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         if self.session is None:
             return
@@ -711,8 +726,6 @@ class Bridge(commands.Cog):
             "content": new_content[:MAX_CONTENT],
             "allowed_mentions": {"parse": []},
         }
-        if embeds is not None:
-            patch_body["embeds"] = embeds[:10]
         try:
             async with self.session.patch(url, json=patch_body) as resp:
                 if resp.status in (401, 404):
@@ -824,6 +837,10 @@ class Bridge(commands.Cog):
         _, target_ids = mapped
 
         body = after.clean_content.strip()
+        if after.embeds:
+            embed_text = _embeds_to_markdown([e.to_dict() for e in after.embeds])
+            if embed_text:
+                body = (body + "\n" if body else "") + embed_text
         if after.attachments:
             urls = "\n".join(a.url for a in after.attachments)
             body = (body + "\n" if body else "") + urls
@@ -831,13 +848,11 @@ class Bridge(commands.Cog):
         if quote:
             body = quote + body
 
-        pieces = _chunk(body) if body else [""]
-        embed_dicts = [e.to_dict() for e in after.embeds]
+        pieces = _chunk(body)
         for idx, target_id in enumerate(target_ids):
             if idx < len(pieces):
-                msg_embeds = embed_dicts if idx == len(pieces) - 1 else []
                 await self._edit_webhook_message(
-                    link.fluxer_webhook_url, target_id, pieces[idx], "Fluxer", embeds=msg_embeds
+                    link.fluxer_webhook_url, target_id, pieces[idx], "Fluxer"
                 )
             else:
                 await self._delete_webhook_message(link.fluxer_webhook_url, target_id, "Fluxer")
