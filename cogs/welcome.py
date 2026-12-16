@@ -13,11 +13,6 @@ log = logging.getLogger(__name__)
 DARK = discord.Colour(0x2B2D31)
 
 
-class _SafeDict(dict):
-    def __missing__(self, key: str) -> str:
-        return "{" + key + "}"
-
-
 class Welcome(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -49,17 +44,11 @@ class Welcome(commands.Cog):
             log.warning("WELCOME_CHANNEL_ID %s is not a valid channel", config.WELCOME_CHANNEL_ID)
             return
 
-        text = config.WELCOME_MESSAGE.format_map(
-            _SafeDict(
-                user=member.mention,
-                name=member.display_name,
-                server=guild.name,
-                count=guild.member_count or len(guild.members),
-            )
-        )
         embed = discord.Embed(
-            title=f"Welcome, {member.display_name}!",
-            description=text,
+            description=(
+                f"### Welcome, {member.mention}!\n"
+                "Hope you enjoy your time here. Grab your roles and enjoy."
+            ),
             colour=DARK,
             timestamp=discord.utils.utcnow(),
         )
@@ -72,7 +61,7 @@ class Welcome(commands.Cog):
         embed.set_footer(text=guild.name, icon_url=guild.icon.url if guild.icon else None)
 
         try:
-            await channel.send(content=member.mention, embed=embed)
+            await channel.send(embed=embed)
         except discord.HTTPException:
             log.exception("Failed to send welcome message")
 
