@@ -2,8 +2,8 @@
 
 Features:
   * Auto-matches & creates public text channels by name
-  * Two-way messages, attachments, embeds (as Markdown), and reply quotes
-  * Bridges this bot's own embeds (welcome, level-up, /rank, custom embeds) to Fluxer
+  * Two-way messages, attachments, native embeds, and reply quotes
+  * Bridges this bot's own embeds (welcome, level-up, /rank, custom embeds) as Little_Worker
   * Two-way message edits and deletions
   * Two-way typing indicators
   * Loop prevention (ignores webhooks and other bots)
@@ -30,6 +30,7 @@ import config
 log = logging.getLogger(__name__)
 
 WEBHOOK_NAME = "Chat Bridge"
+FLUXER_BOT_USERNAME = "Little_Worker"
 DEFAULT_FLUXER_GATEWAY = "wss://gateway.fluxer.app"
 FATAL_CLOSE_CODES = {4004, 4010, 4011, 4012, 4013, 4014}
 FLUXER_TEXT_TYPES = {0, 5}
@@ -74,24 +75,6 @@ def _format_reply_quote(author_name: str, text: str) -> str:
     return f"> **{author_name}**: {snippet}\n"
 
 
-def _embeds_to_markdown(embeds: list[dict[str, Any]]) -> str:
-    blocks: list[str] = []
-    for emb in embeds:
-        lines: list[str] = []
-        if emb.get("title"):
-            lines.append(f"**{emb['title']}**")
-        if emb.get("description"):
-            lines.append(emb["description"])
-        for field in emb.get("fields") or []:
-            name = field.get("name", "")
-            val = field.get("value", "")
-            if name or val:
-                lines.append(f"**{name}:** {val}")
-        if lines:
-            blocks.append("\n".join(f"> {line}" for line in "\n".join(lines).splitlines()))
-    return "\n\n".join(blocks)
-
-
 def _chunk(text: str, limit: int = MAX_CONTENT) -> list[str]:
     chunks: list[str] = []
     while len(text) > limit:
@@ -114,24 +97,26 @@ def build_payloads(
     embeds: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     body = content.strip()
-    if embeds:
-        embed_text = _embeds_to_markdown(embeds)
-        if embed_text:
-            body = (body + "\n" if body else "") + embed_text
     if attachment_urls:
         body = (body + "\n" if body else "") + "\n".join(attachment_urls)
     if reply_quote:
         body = reply_quote + body
-    if not body:
+
+    clean_embeds = (embeds or [])[:10]
+    if not body and not clean_embeds:
         return []
 
+    pieces = _chunk(body) if body else [""]
     payloads = []
-    for piece in _chunk(body):
+    for idx, piece in enumerate(pieces):
         payload: dict[str, Any] = {
-            "content": piece,
             "username": _clean_username(username),
             "allowed_mentions": {"parse": []},
         }
+        if piece:
+            payload["content"] = piece
+        if idx == len(pieces) - 1 and clean_embeds:
+            payload["embeds"] = clean_embeds
         if avatar_url:
             payload["avatar_url"] = avatar_url
         payloads.append(payload)
@@ -682,9 +667,11 @@ class Bridge(commands.Cog):
         assert self.session is not None
         sep = "&" if "?" in url else "?"
         post_url = f"{url}{sep}wait=true"
+        current_payload = dict(payload)
+
         for attempt in range(3):
             try:
-                async with self.session.post(post_url, json=payload) as resp:
+                async with self.session.post(post_url, json=current_payload) as resp:
                     if resp.status == 429:
                         try:
                             data = await resp.json(content_type=None)
@@ -692,6 +679,19 @@ class Bridge(commands.Cog):
                         except Exception:
                             wait = 1.0
                         await asyncio.sleep(min(wait, 30))
+                        continue
+                    if resp.status == 400 and (
+                        "avatar_url" in current_payload
+                        or current_payload.get("username") != FLUXER_BOT_USERNAME
+                    ):
+                        body = (await resp.text())[:300]
+                        log.warning(
+                            "%s webhook rejected payload (%s); retrying with fallback profile",
+                            label,
+                            body,
+                        )
+                        current_payload.pop("avatar_url", None)
+                        current_payload["username"] = FLUXER_BOT_USERNAME
                         continue
                     if resp.status >= 400:
                         body = (await resp.text())[:300]
@@ -701,7 +701,11 @@ class Bridge(commands.Cog):
                         return 204, None
                     try:
                         data = await resp.json(content_type=None)
-                        msg_id = str(data["id"]) if isinstance(data, dict) and data.get("id") else None
+                        msg_id = (
+                            str(data["id"])
+                            if isinstance(data, dict) and data.get("id")
+                            else None
+                        )
                     except Exception:
                         msg_id = None
                     return resp.status, msg_id
@@ -717,6 +721,7 @@ class Bridge(commands.Cog):
         target_msg_id: str,
         new_content: str,
         label: str,
+        embeds: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         if self.session is None:
             return
@@ -726,6 +731,8 @@ class Bridge(commands.Cog):
             "content": new_content[:MAX_CONTENT],
             "allowed_mentions": {"parse": []},
         }
+        if embeds is not None:
+            patch_body["embeds"] = embeds[:10]
         try:
             async with self.session.patch(url, json=patch_body) as resp:
                 if resp.status in (401, 404):
@@ -798,10 +805,12 @@ class Bridge(commands.Cog):
         ):
             return
 
+        webhook_username = FLUXER_BOT_USERNAME if is_own_bot else message.author.display_name
+
         payloads = build_payloads(
             content=message.clean_content,
             attachment_urls=[a.url for a in message.attachments],
-            username=message.author.display_name,
+            username=webhook_username,
             avatar_url=message.author.display_avatar.url,
             reply_quote=self._discord_reply_quote(message),
             embeds=[e.to_dict() for e in message.embeds],
@@ -837,10 +846,6 @@ class Bridge(commands.Cog):
         _, target_ids = mapped
 
         body = after.clean_content.strip()
-        if after.embeds:
-            embed_text = _embeds_to_markdown([e.to_dict() for e in after.embeds])
-            if embed_text:
-                body = (body + "\n" if body else "") + embed_text
         if after.attachments:
             urls = "\n".join(a.url for a in after.attachments)
             body = (body + "\n" if body else "") + urls
@@ -848,11 +853,13 @@ class Bridge(commands.Cog):
         if quote:
             body = quote + body
 
-        pieces = _chunk(body)
+        pieces = _chunk(body) if body else [""]
+        embed_dicts = [e.to_dict() for e in after.embeds]
         for idx, target_id in enumerate(target_ids):
             if idx < len(pieces):
+                msg_embeds = embed_dicts if idx == len(pieces) - 1 else []
                 await self._edit_webhook_message(
-                    link.fluxer_webhook_url, target_id, pieces[idx], "Fluxer"
+                    link.fluxer_webhook_url, target_id, pieces[idx], "Fluxer", embeds=msg_embeds
                 )
             else:
                 await self._delete_webhook_message(link.fluxer_webhook_url, target_id, "Fluxer")
