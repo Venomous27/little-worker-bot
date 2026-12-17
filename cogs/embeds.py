@@ -19,7 +19,6 @@ class Embeds(commands.Cog):
     @app_commands.command(name="embed", description="Send a custom embed to a channel.")
     @app_commands.guild_only()
     @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(
         channel="Channel to send to",
         title="Embed title (max 256 chars)",

@@ -1,12 +1,17 @@
 """Automatic two-way bridge between a Discord server and a Fluxer community.
 
-Features:
-  * Auto-matches & creates public text channels by name
-  * Two-way messages, attachments, embeds (as Markdown), and reply quotes
-  * Bridges this bot's own embeds (welcome, level-up, /rank, custom embeds) as Little_Worker
-  * Two-way message edits and deletions
-  * Two-way typing indicators
-  * Loop prevention (ignores webhooks and other bots)
+Every public text channel is paired by name (missing ones are created), webhooks are set up
+automatically, and these things are mirrored in both directions:
+
+  * messages (author name + avatar), attachments and reply quotes
+  * edits and deletes (single and bulk)
+  * typing indicators
+  * this bot's own embeds (welcome, level-up, /rank, /embed), rendered as Markdown on Fluxer
+
+Loop prevention: webhook messages, other bots and the bridge's own webhooks are ignored.
+Edits/deletes only act on messages the bridge itself recorded, and every job for a direction
+goes through one ordered queue, so an edit or delete can never overtake the original send.
+Channels that @everyone cannot view are never bridged.
 """
 from __future__ import annotations
 
@@ -29,14 +34,22 @@ import config
 
 log = logging.getLogger(__name__)
 
+D2F, F2D = "d2f", "f2d"                 # Discord -> Fluxer, Fluxer -> Discord
+TARGET = {D2F: "Fluxer", F2D: "Discord"}  # where messages of that direction are posted
+
 WEBHOOK_NAME = "Chat Bridge"
-FLUXER_BOT_USERNAME = "Little_Worker"
-DEFAULT_FLUXER_GATEWAY = "wss://gateway.fluxer.app"
+BRIDGE_USERNAME = "Little_Worker"       # name used for this bot's own messages on Fluxer
+DEFAULT_FLUXER_GATEWAY = "wss://gateway.fluxer.com"
 FATAL_CLOSE_CODES = {4004, 4010, 4011, 4012, 4013, 4014}
-FLUXER_TEXT_TYPES = {0, 5}
+FLUXER_TEXT_TYPES = {0, 5}              # text + announcement channels
 VIEW_CHANNEL = 1 << 10
 MAX_CONTENT = 2000
 TYPING_COOLDOWN = 8.0
+BRIDGED_TYPES = (
+    discord.MessageType.default,
+    discord.MessageType.reply,
+    discord.MessageType.chat_input_command,
+)
 DISPATCH_EVENTS = {
     "MESSAGE_CREATE",
     "MESSAGE_UPDATE",
@@ -50,6 +63,8 @@ DISPATCH_EVENTS = {
 
 _BLOCKED_NAME = re.compile(r"(?i)(discord|clyde)")
 _LEET = str.maketrans({"o": "0", "O": "0", "l": "1", "L": "1"})
+_CUSTOM_EMOJI = re.compile(r"<a?:(\w+):\d+>")
+_USER_MENTION = re.compile(r"<@!?(\d+)>")
 
 
 # --------------------------------------------------------------------- helpers
@@ -62,17 +77,34 @@ def _norm(name: str) -> str:
     return name.strip().lower()
 
 
+def _to_int(value: Any) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _clean_username(name: str) -> str:
     """Discord webhooks reject names containing 'discord'/'clyde' and need 1-80 chars."""
     name = _BLOCKED_NAME.sub(lambda m: m.group(0).translate(_LEET), name).strip()
     return (name or "Unknown")[:80]
 
 
-def _format_reply_quote(author_name: str, text: str) -> str:
+def _plain(text: str, mentions: Optional[list[dict[str, Any]]] = None) -> str:
+    """Makes text readable on the other platform: ':emoji:' and '@name' instead of raw IDs."""
+    names = {
+        str(u.get("id")): u.get("global_name") or u.get("username") or "user"
+        for u in mentions or []
+    }
+    text = _USER_MENTION.sub(lambda m: "@" + names.get(m.group(1), "user"), text)
+    return _CUSTOM_EMOJI.sub(r":\1:", text)
+
+
+def _quote(author: str, text: str) -> str:
     snippet = " ".join((text or "[attachment]").split())
     if len(snippet) > 90:
         snippet = snippet[:87] + "..."
-    return f"> **{author_name}**: {snippet}\n"
+    return f"> **{author}**: {snippet}\n"
 
 
 def _embeds_to_markdown(embeds: list[dict[str, Any]]) -> str:
@@ -83,14 +115,26 @@ def _embeds_to_markdown(embeds: list[dict[str, Any]]) -> str:
             lines.append(f"**{emb['title']}**")
         if emb.get("description"):
             lines.append(emb["description"])
-        for field in emb.get("fields") or []:
-            name = field.get("name", "")
-            val = field.get("value", "")
-            if name or val:
-                lines.append(f"**{name}:** {val}")
+        for fld in emb.get("fields") or []:
+            name, value = fld.get("name", ""), fld.get("value", "")
+            if name or value:
+                lines.append(f"**{name}:** {value}")
         if lines:
             blocks.append("\n".join(f"> {line}" for line in "\n".join(lines).splitlines()))
     return "\n\n".join(blocks)
+
+
+def _compose(
+    content: str,
+    *,
+    embeds: Optional[list[dict[str, Any]]] = None,
+    urls: list[str] | None = None,
+    quote: str = "",
+) -> str:
+    """Builds the text that gets posted: content, embeds, attachment links, then a reply quote."""
+    parts = [content.strip(), _embeds_to_markdown(embeds) if embeds else "", *(urls or [])]
+    body = "\n".join(p for p in parts if p)
+    return quote + body if body else ""
 
 
 def _chunk(text: str, limit: int = MAX_CONTENT) -> list[str]:
@@ -106,37 +150,11 @@ def _chunk(text: str, limit: int = MAX_CONTENT) -> list[str]:
     return chunks
 
 
-def build_payloads(
-    content: str,
-    attachment_urls: list[str],
-    username: str,
-    avatar_url: Optional[str],
-    reply_quote: str = "",
-    embeds: Optional[list[dict[str, Any]]] = None,
-) -> list[dict[str, Any]]:
-    body = content.strip()
-    if embeds:
-        embed_text = _embeds_to_markdown(embeds)
-        if embed_text:
-            body = (body + "\n" if body else "") + embed_text
-    if attachment_urls:
-        body = (body + "\n" if body else "") + "\n".join(attachment_urls)
-    if reply_quote:
-        body = reply_quote + body
-    if not body:
-        return []
-
-    payloads = []
-    for piece in _chunk(body):
-        payload: dict[str, Any] = {
-            "content": piece,
-            "username": _clean_username(username),
-            "allowed_mentions": {"parse": []},
-        }
-        if avatar_url:
-            payload["avatar_url"] = avatar_url
-        payloads.append(payload)
-    return payloads
+async def _retry_after(resp: aiohttp.ClientResponse) -> float:
+    try:
+        return float((await resp.json(content_type=None)).get("retry_after", 1))
+    except Exception:
+        return 1.0
 
 
 class FatalGatewayError(Exception):
@@ -158,6 +176,21 @@ class Link:
     discord_webhook_url: str
     fluxer_webhook_url: str
 
+    def webhook_for(self, direction: str) -> str:
+        """The webhook messages of this direction are posted through."""
+        return self.fluxer_webhook_url if direction == D2F else self.discord_webhook_url
+
+
+@dataclass
+class Job:
+    kind: str                      # "send" | "edit" | "delete"
+    direction: str                 # D2F | F2D
+    link: Link
+    source_ids: list[str]          # ids of the ORIGINAL message(s)
+    body: str = ""
+    username: str = ""
+    avatar_url: Optional[str] = None
+
 
 # --------------------------------------------------------------- Fluxer gateway
 class FluxerGateway:
@@ -168,14 +201,12 @@ class FluxerGateway:
         session: aiohttp.ClientSession,
         token: str,
         api_base: str,
-        gateway_url: str,
         intents: int,
         on_dispatch: Callable[[str, dict[str, Any]], Awaitable[None]],
     ) -> None:
         self.session = session
         self.token = token
         self.api_base = api_base
-        self.fixed_gateway_url = gateway_url
         self.intents = intents
         self.on_dispatch = on_dispatch
 
@@ -215,8 +246,6 @@ class FluxerGateway:
             await self._ws.close()
 
     async def _discover_url(self) -> str:
-        if self.fixed_gateway_url:
-            return self.fixed_gateway_url
         try:
             async with self.session.get(
                 f"{self.api_base}/v1/gateway/bot",
@@ -367,22 +396,16 @@ class Bridge(commands.Cog):
         self._by_fluxer: dict[int, Link] = {}     # keyed by Fluxer channel id
         self._webhook_ids: set[str] = set()       # our own webhooks (loop prevention)
 
-        # Typing rate-limiters: channel_id -> last monotonic timestamp
-        self._d2f_typing: dict[int, float] = {}
-        self._f2d_typing: dict[int, float] = {}
-
-        # Queue items: (direction, source_msg_id, discord_channel_id, webhook_url, payloads)
-        self._to_fluxer: asyncio.Queue = asyncio.Queue(maxsize=1000)
-        self._to_discord: asyncio.Queue = asyncio.Queue(maxsize=1000)
+        self._queues = {D2F: asyncio.Queue(maxsize=1000), F2D: asyncio.Queue(maxsize=1000)}
+        self._inflight: set[tuple[str, str]] = set()   # sends queued but not finished yet
+        self._typing_at: dict[tuple[str, int], float] = {}
         self._resync = asyncio.Event()
         self._sync_lock = asyncio.Lock()
 
     # ---------------------------------------------------------------- lifecycle
     async def cog_load(self) -> None:
         if not self.enabled:
-            log.warning(
-                "Bridge disabled: set GUILD_ID, FLUXER_GUILD_ID and FLUXER_BOT_TOKEN in .env"
-            )
+            log.warning("Bridge disabled: set GUILD_ID, FLUXER_GUILD_ID and FLUXER_BOT_TOKEN in .env")
             return
         for row in await self.bot.db.get_bridge_links():
             self._add_link(
@@ -401,14 +424,13 @@ class Bridge(commands.Cog):
             session=self.session,
             token=config.FLUXER_BOT_TOKEN,
             api_base=config.FLUXER_API_BASE,
-            gateway_url=config.FLUXER_GATEWAY_URL,
             intents=config.FLUXER_INTENTS,
             on_dispatch=self._on_fluxer_dispatch,
         )
         self._tasks = [
             asyncio.create_task(self.gateway.run(), name="fluxer-gateway"),
-            asyncio.create_task(self._worker(self._to_fluxer, "Fluxer"), name="bridge-to-fluxer"),
-            asyncio.create_task(self._worker(self._to_discord, "Discord"), name="bridge-to-discord"),
+            asyncio.create_task(self._worker(D2F), name="bridge-d2f"),
+            asyncio.create_task(self._worker(F2D), name="bridge-f2d"),
             asyncio.create_task(self._sync_loop(), name="bridge-sync"),
         ]
 
@@ -426,53 +448,75 @@ class Bridge(commands.Cog):
     def _add_link(self, link: Link) -> None:
         self.links[link.discord_channel_id] = link
         self._by_fluxer[link.fluxer_channel_id] = link
-        self._webhook_ids.add(_webhook_id(link.discord_webhook_url))
-        self._webhook_ids.add(_webhook_id(link.fluxer_webhook_url))
+        self._webhook_ids |= {_webhook_id(link.discord_webhook_url), _webhook_id(link.fluxer_webhook_url)}
         self._webhook_ids.discard("")
 
     async def _drop_link(self, link: Link) -> None:
         self.links.pop(link.discord_channel_id, None)
         self._by_fluxer.pop(link.fluxer_channel_id, None)
-        self._webhook_ids.discard(_webhook_id(link.discord_webhook_url))
-        self._webhook_ids.discard(_webhook_id(link.fluxer_webhook_url))
+        self._webhook_ids -= {_webhook_id(link.discord_webhook_url), _webhook_id(link.fluxer_webhook_url)}
         await self.bot.db.delete_bridge_link(link.discord_channel_id)
         log.info("Bridge: unlinked #%s", link.name)
 
     def _invalidate_url(self, url: str) -> None:
+        """A webhook returned 401/404 (deleted?). Drop its link and re-sync to repair it."""
         for link in list(self.links.values()):
             if url in (link.discord_webhook_url, link.fluxer_webhook_url):
                 asyncio.create_task(self._drop_link(link))
                 self._resync.set()
                 return
 
-    # ------------------------------------------------------------ Fluxer REST
-    async def _fx(
+    # ------------------------------------------------------------------- HTTP
+    async def _request(
         self,
         method: str,
-        path: str,
+        url: str,
         *,
         json_body: Optional[dict[str, Any]] = None,
-        expect_json: bool = True,
-    ) -> Any:
+        headers: Optional[dict[str, str]] = None,
+        quiet: bool = False,
+    ) -> tuple[int, Any]:
+        """One HTTP call with 429 handling and network retries. Returns (status, parsed body).
+
+        Status 0 means every attempt failed. URLs are never logged (webhook URLs hold secrets).
+        """
         assert self.session is not None
-        url = f"{config.FLUXER_API_BASE}{path}"
-        headers = {"Authorization": f"Bot {config.FLUXER_BOT_TOKEN}"}
-        for _ in range(4):
-            async with self.session.request(method, url, headers=headers, json=json_body) as resp:
-                if resp.status == 429:
+        for attempt in range(4):
+            try:
+                async with self.session.request(method, url, json=json_body, headers=headers) as resp:
+                    if resp.status == 429:
+                        await asyncio.sleep(min(await _retry_after(resp), 30))
+                        continue
+                    text = await resp.text()
                     try:
-                        data = await resp.json(content_type=None)
-                        wait = float(data.get("retry_after", 1))
-                    except Exception:
-                        wait = 1.0
-                    await asyncio.sleep(min(wait, 30))
-                    continue
-                if resp.status >= 400:
-                    raise FluxerAPIError(resp.status, (await resp.text())[:300])
-                if resp.status == 204 or not expect_json:
-                    return None
-                return await resp.json(content_type=None)
-        raise FluxerAPIError(429, "rate limited repeatedly")
+                        data = json.loads(text) if text else None
+                    except ValueError:
+                        data = text
+                    # A 404 on edit/delete just means the message is already gone.
+                    expected_404 = resp.status == 404 and method != "POST"
+                    if resp.status >= 400 and not quiet and not expected_404:
+                        log.warning("%s -> HTTP %s: %s", method, resp.status, str(data)[:300])
+                    return resp.status, data
+            except aiohttp.ClientError as exc:
+                log.warning("%s request failed (%s), retrying", method, exc)
+                await asyncio.sleep(1 + attempt)
+        log.error("Giving up on a %s request after retries", method)
+        return 0, None
+
+    async def _fx(
+        self, method: str, path: str, *, json_body: Optional[dict[str, Any]] = None, quiet: bool = False
+    ) -> Any:
+        """Authenticated Fluxer REST call. Raises FluxerAPIError on failure."""
+        status, data = await self._request(
+            method,
+            f"{config.FLUXER_API_BASE}{path}",
+            json_body=json_body,
+            headers={"Authorization": f"Bot {config.FLUXER_BOT_TOKEN}"},
+            quiet=quiet,
+        )
+        if status == 0 or status >= 400:
+            raise FluxerAPIError(status, str(data)[:300])
+        return data
 
     # -------------------------------------------------------------------- sync
     def _discord_ok(self, channel: discord.TextChannel) -> bool:
@@ -485,12 +529,8 @@ class Bridge(commands.Cog):
         if _norm(channel.get("name") or "") in config.BRIDGE_EXCLUDE_CHANNELS:
             return False
         for ow in channel.get("permission_overwrites") or []:
-            if str(ow.get("id")) == str(config.FLUXER_GUILD_ID):
-                try:
-                    deny = int(ow.get("deny") or 0)
-                except (TypeError, ValueError):
-                    deny = 0
-                if deny & VIEW_CHANNEL:
+            if str(ow.get("id")) == str(config.FLUXER_GUILD_ID):  # the @everyone overwrite
+                if (_to_int(ow.get("deny")) or 0) & VIEW_CHANNEL:
                     return False
         return True
 
@@ -508,14 +548,15 @@ class Bridge(commands.Cog):
         return hook.url
 
     async def _ensure_fluxer_webhook(self, channel_id: int) -> str:
+        # Fluxer only returns a webhook's token when it's created, so stale copies are useless.
         try:
-            existing = await self._fx("GET", f"/v1/channels/{channel_id}/webhooks")
+            existing = await self._fx("GET", f"/v1/channels/{channel_id}/webhooks", quiet=True)
         except FluxerAPIError:
             existing = []
         for hook in existing or []:
             if hook.get("name") == WEBHOOK_NAME:
                 try:
-                    await self._fx("DELETE", f"/v1/webhooks/{hook['id']}", expect_json=False)
+                    await self._fx("DELETE", f"/v1/webhooks/{hook['id']}", quiet=True)
                 except FluxerAPIError:
                     pass
         created = await self._fx(
@@ -534,14 +575,14 @@ class Bridge(commands.Cog):
         except (discord.HTTPException, FluxerAPIError, KeyError) as exc:
             log.warning("Bridge: couldn't link #%s: %s", dch.name, exc)
             return False
-        link = Link(dch.name, dch.id, fluxer_id, d_url, f_url)
         await self.bot.db.save_bridge_link(dch.id, fluxer_id, dch.name, d_url, f_url)
-        self._add_link(link)
+        self._add_link(Link(dch.name, dch.id, fluxer_id, d_url, f_url))
         log.info("Bridge: linked Discord #%s <-> Fluxer channel %s", dch.name, fluxer_id)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.5)  # be gentle with rate limits when linking many channels
         return True
 
     async def _sync(self) -> int:
+        """Pairs channels by name, creating missing ones. Returns the number of new links."""
         async with self._sync_lock:
             guild = self.bot.get_guild(config.GUILD_ID)
             if guild is None:
@@ -553,26 +594,20 @@ class Bridge(commands.Cog):
                 log.error("Bridge: couldn't list Fluxer channels: %s", exc)
                 return 0
 
+            fluxer_text = [c for c in raw if c.get("type") in FLUXER_TEXT_TYPES]
             all_d_names = {_norm(c.name) for c in guild.text_channels}
-            all_f_names = {
-                _norm(c.get("name") or "") for c in raw if c.get("type") in FLUXER_TEXT_TYPES
-            }
+            all_f_names = {_norm(c.get("name") or "") for c in fluxer_text}
             d_chans = {c.id: c for c in guild.text_channels if self._discord_ok(c)}
-            f_chans = {
-                int(c["id"]): c
-                for c in raw
-                if c.get("type") in FLUXER_TEXT_TYPES and self._fluxer_ok(c)
-            }
+            f_chans = {int(c["id"]): c for c in fluxer_text if self._fluxer_ok(c)}
 
+            # Drop links whose channels vanished or became private/excluded.
             for link in list(self.links.values()):
                 if link.discord_channel_id not in d_chans or link.fluxer_channel_id not in f_chans:
                     await self._drop_link(link)
 
-            free_f: dict[str, dict[str, Any]] = {}
-            for fid, fch in f_chans.items():
-                if fid not in self._by_fluxer:
-                    free_f.setdefault(_norm(fch.get("name") or ""), fch)
-
+            free_f = {
+                _norm(c.get("name") or ""): c for fid, c in f_chans.items() if fid not in self._by_fluxer
+            }
             created = 0
             for dch in d_chans.values():
                 if dch.id in self.links:
@@ -591,15 +626,13 @@ class Bridge(commands.Cog):
                     except FluxerAPIError as exc:
                         log.warning("Bridge: couldn't create Fluxer channel #%s: %s", dch.name, exc)
                         continue
-                if fch is None:
-                    continue
-                if await self._create_link(dch, fch):
+                if fch is not None and await self._create_link(dch, fch):
                     created += 1
 
             if config.BRIDGE_CREATE_MISSING:
                 for key, fch in list(free_f.items()):
                     if key in all_d_names:
-                        continue
+                        continue  # a private/excluded Discord channel already uses this name
                     try:
                         dch = await guild.create_text_channel(
                             name=key, reason="Bridge: mirror Fluxer channel"
@@ -623,12 +656,10 @@ class Bridge(commands.Cog):
             except Exception:
                 log.exception("Bridge sync failed")
             try:
-                await asyncio.wait_for(
-                    self._resync.wait(), timeout=config.BRIDGE_SYNC_INTERVAL_SECONDS
-                )
+                await asyncio.wait_for(self._resync.wait(), timeout=config.BRIDGE_SYNC_INTERVAL_SECONDS)
             except asyncio.TimeoutError:
                 pass
-            await asyncio.sleep(3)
+            await asyncio.sleep(3)  # debounce bursts of channel events
             self._resync.clear()
 
     # -------------------------------------------------- channel change triggers
@@ -646,450 +677,293 @@ class Bridge(commands.Cog):
     async def on_guild_channel_update(
         self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel
     ) -> None:
-        if not self.enabled or after.guild.id != config.GUILD_ID:
-            return
-        if before.name != after.name or before.overwrites != after.overwrites:
-            self._resync.set()
+        if self.enabled and after.guild.id == config.GUILD_ID:
+            if before.name != after.name or before.overwrites != after.overwrites:
+                self._resync.set()
 
-    # --------------------------------------------------- outbound queue workers
-    async def _worker(self, queue: asyncio.Queue, label: str) -> None:
+    # ------------------------------------------------------- job queue + workers
+    def _submit(self, job: Job) -> None:
+        try:
+            self._queues[job.direction].put_nowait(job)
+        except asyncio.QueueFull:
+            log.warning("%s bridge queue is full; dropping a %s", TARGET[job.direction], job.kind)
+            return
+        if job.kind == "send":
+            self._inflight.add((job.direction, job.source_ids[0]))
+
+    async def _is_tracked(self, direction: str, source_id: str) -> bool:
+        """True if the bridge has (or is about to have) a copy of this original message."""
+        return (direction, source_id) in self._inflight or (
+            await self.bot.db.get_bridge_message(direction, source_id) is not None
+        )
+
+    async def _worker(self, direction: str) -> None:
+        queue = self._queues[direction]
         while True:
-            direction, source_msg_id, discord_channel_id, url, payloads = await queue.get()
-            created_ids: list[str] = []
+            job = await queue.get()
             try:
-                for payload in payloads:
-                    status, msg_id = await self._post_webhook(url, payload, label)
-                    if status in (401, 404):
-                        self._invalidate_url(url)
-                        break
-                    if msg_id:
-                        created_ids.append(msg_id)
-                    await asyncio.sleep(0.25)
-                if created_ids:
-                    await self.bot.db.save_bridge_message(
-                        direction, source_msg_id, discord_channel_id, created_ids
-                    )
+                if job.kind == "send":
+                    await self._send(job)
+                elif job.kind == "edit":
+                    await self._edit(job)
+                else:
+                    await self._delete(job)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception("Unexpected error posting to %s", label)
+                log.exception("Bridge %s job to %s failed", job.kind, TARGET[direction])
             finally:
+                if job.kind == "send":
+                    self._inflight.discard((direction, job.source_ids[0]))
                 queue.task_done()
 
-    async def _post_webhook(
-        self, url: str, payload: dict[str, Any], label: str
-    ) -> tuple[int, Optional[str]]:
-        """POSTs to a webhook with ?wait=true. Returns (HTTP status, created message ID)."""
-        assert self.session is not None
-        sep = "&" if "?" in url else "?"
-        post_url = f"{url}{sep}wait=true"
-        current_payload = dict(payload)
-
-        for attempt in range(3):
-            try:
-                async with self.session.post(post_url, json=current_payload) as resp:
-                    if resp.status == 429:
-                        try:
-                            data = await resp.json(content_type=None)
-                            wait = float(data.get("retry_after", 1))
-                        except Exception:
-                            wait = 1.0
-                        await asyncio.sleep(min(wait, 30))
-                        continue
-                    if resp.status == 400 and (
-                        "avatar_url" in current_payload
-                        or current_payload.get("username") != FLUXER_BOT_USERNAME
-                    ):
-                        body = (await resp.text())[:300]
-                        log.warning(
-                            "%s webhook rejected payload (%s); retrying with fallback profile",
-                            label,
-                            body,
-                        )
-                        current_payload.pop("avatar_url", None)
-                        current_payload["username"] = FLUXER_BOT_USERNAME
-                        continue
-                    if resp.status >= 400:
-                        body = (await resp.text())[:300]
-                        log.warning("%s webhook returned HTTP %s: %s", label, resp.status, body)
-                        return resp.status, None
-                    if resp.status == 204:
-                        return 204, None
-                    try:
-                        data = await resp.json(content_type=None)
-                        msg_id = (
-                            str(data["id"])
-                            if isinstance(data, dict) and data.get("id")
-                            else None
-                        )
-                    except Exception:
-                        msg_id = None
-                    return resp.status, msg_id
-            except aiohttp.ClientError as exc:
-                log.warning("%s webhook request failed (%s), retrying", label, exc)
-                await asyncio.sleep(1 + attempt)
-        log.error("Giving up on a %s webhook message after retries", label)
-        return 0, None
-
-    async def _edit_webhook_message(
-        self,
-        webhook_url: str,
-        target_msg_id: str,
-        new_content: str,
-        label: str,
-    ) -> None:
-        if self.session is None:
-            return
-        base = webhook_url.split("?")[0].rstrip("/")
-        url = f"{base}/messages/{target_msg_id}"
-        patch_body: dict[str, Any] = {
-            "content": new_content[:MAX_CONTENT],
+    async def _post(self, job: Job, content: str) -> tuple[int, Optional[str]]:
+        """Posts one message through the destination webhook. Returns (status, new message id)."""
+        url = job.link.webhook_for(job.direction)
+        payload: dict[str, Any] = {
+            "content": content,
+            "username": _clean_username(job.username),
             "allowed_mentions": {"parse": []},
         }
-        try:
-            async with self.session.patch(url, json=patch_body) as resp:
-                if resp.status in (401, 404):
-                    log.debug("%s target message %s not found for edit", label, target_msg_id)
-                elif resp.status >= 400:
-                    log.warning("%s webhook edit failed HTTP %s", label, resp.status)
-        except aiohttp.ClientError:
-            pass
+        if job.avatar_url:
+            payload["avatar_url"] = job.avatar_url
+        status, data = await self._request("POST", f"{url}?wait=true", json_body=payload)
+        if status == 400 and job.username != BRIDGE_USERNAME:
+            # The custom name/avatar was refused: post as the bridge but keep the attribution.
+            fallback = {
+                "content": f"**{job.username}**: {content}"[:MAX_CONTENT],
+                "username": BRIDGE_USERNAME,
+                "allowed_mentions": {"parse": []},
+            }
+            status, data = await self._request("POST", f"{url}?wait=true", json_body=fallback)
+        message_id = str(data["id"]) if isinstance(data, dict) and data.get("id") else None
+        return status, message_id
 
-    async def _delete_webhook_message(
-        self, webhook_url: str, target_msg_id: str, label: str
-    ) -> None:
-        if self.session is None:
-            return
-        base = webhook_url.split("?")[0].rstrip("/")
-        url = f"{base}/messages/{target_msg_id}"
-        try:
-            async with self.session.delete(url) as resp:
-                if resp.status not in (200, 204, 404):
-                    log.warning("%s webhook delete failed HTTP %s", label, resp.status)
-        except aiohttp.ClientError:
-            pass
+    async def _send(self, job: Job) -> None:
+        ids: list[str] = []
+        for chunk in _chunk(job.body):
+            status, message_id = await self._post(job, chunk)
+            if status in (401, 404):
+                self._invalidate_url(job.link.webhook_for(job.direction))
+                break
+            if message_id:
+                ids.append(message_id)
+            await asyncio.sleep(0.25)
+        if ids:
+            await self.bot.db.save_bridge_message(
+                job.direction, job.source_ids[0], job.link.discord_channel_id, ids
+            )
 
-    @staticmethod
-    def _enqueue(
-        queue: asyncio.Queue,
-        direction: str,
-        source_msg_id: str,
-        discord_channel_id: int,
-        url: str,
-        payloads: list[dict[str, Any]],
-        label: str,
-    ) -> None:
-        if not payloads:
+    async def _edit(self, job: Job) -> None:
+        mapped = await self.bot.db.get_bridge_message(job.direction, job.source_ids[0])
+        chunks = _chunk(job.body)
+        if not mapped or not chunks:
             return
-        try:
-            queue.put_nowait((direction, source_msg_id, discord_channel_id, url, payloads))
-        except asyncio.QueueFull:
-            log.warning("%s bridge queue is full; dropping a message", label)
+        url = job.link.webhook_for(job.direction)
+        target_ids = mapped[1]
+        if len(chunks) == len(target_ids):
+            for message_id, chunk in zip(target_ids, chunks):
+                await self._request(
+                    "PATCH",
+                    f"{url}/messages/{message_id}",
+                    json_body={"content": chunk, "allowed_mentions": {"parse": []}},
+                )
+            return
+        # The text now needs a different number of messages: replace the old copies.
+        for message_id in target_ids:
+            await self._request("DELETE", f"{url}/messages/{message_id}")
+        await self.bot.db.delete_bridge_message(job.direction, job.source_ids[0])
+        await self._send(job)
+
+    async def _delete(self, job: Job) -> None:
+        url = job.link.webhook_for(job.direction)
+        for source_id in job.source_ids:
+            mapped = await self.bot.db.get_bridge_message(job.direction, source_id)
+            if not mapped:
+                continue
+            for message_id in mapped[1]:
+                await self._request("DELETE", f"{url}/messages/{message_id}")
+            await self.bot.db.delete_bridge_message(job.direction, source_id)
+
+    def _typing_ready(self, direction: str, channel_id: int) -> bool:
+        now = time.monotonic()
+        key = (direction, channel_id)
+        if now - self._typing_at.get(key, 0.0) < TYPING_COOLDOWN:
+            return False
+        self._typing_at[key] = now
+        return True
 
     # ------------------------------------------------------------ Discord -> Fluxer
-    def _discord_reply_quote(self, message: discord.Message) -> str:
+    def _is_own(self, author: discord.abc.User) -> bool:
+        return self.bot.user is not None and author.id == self.bot.user.id
+
+    def _discord_body(self, message: discord.Message) -> str:
+        quote = ""
         ref = message.reference
-        if ref is None:
-            return ""
-        resolved = ref.resolved
-        if isinstance(resolved, discord.Message):
-            return _format_reply_quote(resolved.author.display_name, resolved.clean_content)
-        return ""
+        if ref is not None and isinstance(ref.resolved, discord.Message):
+            quote = _quote(ref.resolved.author.display_name, _plain(ref.resolved.clean_content))
+        # Rich embeds are mirrored for this bot's own messages only; link previews are skipped
+        # because Fluxer builds its own.
+        embeds = [e.to_dict() for e in message.embeds if e.type == "rich"] if self._is_own(message.author) else []
+        return _compose(
+            _plain(message.clean_content),
+            embeds=embeds,
+            urls=[a.url for a in message.attachments],
+            quote=quote,
+        )
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        if not self.enabled or message.guild is None or message.guild.id != config.GUILD_ID:
+        link = self.links.get(message.channel.id) if self.enabled else None
+        if link is None or message.webhook_id or message.type not in BRIDGED_TYPES:
             return
-        link = self.links.get(message.channel.id)
-        if link is None:
+        own = self._is_own(message.author)
+        if (message.author.bot and not own) or str(message.author.id) in self._webhook_ids:
             return
-        if message.webhook_id:
-            return
-        # Allow this bot's own embeds/messages, but ignore all other bots
-        is_own_bot = self.bot.user is not None and message.author.id == self.bot.user.id
-        if message.author.bot and not is_own_bot:
-            return
-        if str(message.author.id) in self._webhook_ids:
-            return
-        if message.type not in (
-            discord.MessageType.default,
-            discord.MessageType.reply,
-            discord.MessageType.chat_input_command,
-        ):
-            return
-
-        webhook_username = FLUXER_BOT_USERNAME if is_own_bot else message.author.display_name
-
-        payloads = build_payloads(
-            content=message.clean_content,
-            attachment_urls=[a.url for a in message.attachments],
-            username=webhook_username,
-            avatar_url=message.author.display_avatar.url,
-            reply_quote=self._discord_reply_quote(message),
-            embeds=[e.to_dict() for e in message.embeds],
-        )
-        if is_own_bot:
-            log.info(
-                "Bridge: forwarding own bot message (%d embeds, %d payloads) from #%s",
-                len(message.embeds),
-                len(payloads),
-                message.channel.name,
+        body = self._discord_body(message)
+        if body:
+            username = BRIDGE_USERNAME if own else message.author.display_name
+            self._submit(
+                Job("send", D2F, link, [str(message.id)], body, username, message.author.display_avatar.url)
             )
-        self._enqueue(
-            self._to_fluxer,
-            "d2f",
-            str(message.id),
-            message.channel.id,
-            link.fluxer_webhook_url,
-            payloads,
-            "Fluxer",
-        )
 
     @commands.Cog.listener()
-    async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
-        if not self.enabled or after.guild is None or after.guild.id != config.GUILD_ID:
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
+        link = self.links.get(payload.channel_id) if self.enabled else None
+        data = payload.data
+        # Link-preview updates carry no edited_timestamp, so they're skipped here.
+        if link is None or data.get("webhook_id") or not data.get("edited_timestamp"):
             return
-        if after.webhook_id:
+        source_id = str(payload.message_id)
+        channel = self.bot.get_channel(payload.channel_id)
+        if channel is None or not await self._is_tracked(D2F, source_id):
             return
-        is_own_bot = self.bot.user is not None and after.author.id == self.bot.user.id
-        if after.author.bot and not is_own_bot:
+        try:
+            message = await channel.fetch_message(payload.message_id)
+        except discord.HTTPException:
             return
-        if before.clean_content == after.clean_content and before.embeds == after.embeds:
-            return
-        link = self.links.get(after.channel.id)
-        if link is None:
-            return
-
-        mapped = await self.bot.db.get_bridge_message("d2f", str(after.id))
-        if not mapped:
-            return
-        _, target_ids = mapped
-
-        body = after.clean_content.strip()
-        if after.embeds:
-            embed_text = _embeds_to_markdown([e.to_dict() for e in after.embeds])
-            if embed_text:
-                body = (body + "\n" if body else "") + embed_text
-        if after.attachments:
-            urls = "\n".join(a.url for a in after.attachments)
-            body = (body + "\n" if body else "") + urls
-        quote = self._discord_reply_quote(after)
-        if quote:
-            body = quote + body
-
-        pieces = _chunk(body)
-        for idx, target_id in enumerate(target_ids):
-            if idx < len(pieces):
-                await self._edit_webhook_message(
-                    link.fluxer_webhook_url, target_id, pieces[idx], "Fluxer"
-                )
-            else:
-                await self._delete_webhook_message(link.fluxer_webhook_url, target_id, "Fluxer")
+        body = self._discord_body(message)
+        if body:
+            self._submit(Job("edit", D2F, link, [source_id], body))
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        if not self.enabled or payload.guild_id != config.GUILD_ID:
-            return
-        link = self.links.get(payload.channel_id)
-        if link is None:
-            return
-        mapped = await self.bot.db.get_bridge_message("d2f", str(payload.message_id))
-        if not mapped:
-            return
-        _, target_ids = mapped
-        for target_id in target_ids:
-            await self._delete_webhook_message(link.fluxer_webhook_url, target_id, "Fluxer")
-        await self.bot.db.delete_bridge_message("d2f", str(payload.message_id))
+        link = self.links.get(payload.channel_id) if self.enabled else None
+        if link is not None:
+            self._submit(Job("delete", D2F, link, [str(payload.message_id)]))
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
-        if not self.enabled or payload.guild_id != config.GUILD_ID:
-            return
-        link = self.links.get(payload.channel_id)
-        if link is None:
-            return
-        for msg_id in payload.message_ids:
-            mapped = await self.bot.db.get_bridge_message("d2f", str(msg_id))
-            if mapped:
-                for target_id in mapped[1]:
-                    await self._delete_webhook_message(link.fluxer_webhook_url, target_id, "Fluxer")
-                await self.bot.db.delete_bridge_message("d2f", str(msg_id))
+        link = self.links.get(payload.channel_id) if self.enabled else None
+        if link is not None:
+            self._submit(Job("delete", D2F, link, [str(i) for i in payload.message_ids]))
 
     @commands.Cog.listener()
-    async def on_typing(
-        self,
-        channel: discord.abc.Messageable,
-        user: discord.User | discord.Member,
-        when: Any,
-    ) -> None:
-        if not self.enabled or user.bot or not isinstance(channel, discord.TextChannel):
+    async def on_typing(self, channel: discord.abc.Messageable, user: discord.abc.User, when: Any) -> None:
+        link = self.links.get(getattr(channel, "id", 0)) if self.enabled else None
+        if link is None or user.bot or not self._typing_ready(D2F, link.discord_channel_id):
             return
-        link = self.links.get(channel.id)
-        if link is None:
-            return
-        now = time.monotonic()
-        if now - self._d2f_typing.get(channel.id, 0.0) < TYPING_COOLDOWN:
-            return
-        self._d2f_typing[channel.id] = now
         try:
-            await self._fx("POST", f"/v1/channels/{link.fluxer_channel_id}/typing", expect_json=False)
+            await self._fx("POST", f"/v1/channels/{link.fluxer_channel_id}/typing", quiet=True)
         except FluxerAPIError:
             pass
 
     # ------------------------------------------------------------ Fluxer -> Discord
-    async def _on_fluxer_dispatch(self, event: str, data: dict[str, Any]) -> None:
-        if event == "MESSAGE_CREATE":
-            await self._on_fluxer_message(data)
-        elif event == "MESSAGE_UPDATE":
-            await self._on_fluxer_message_edit(data)
-        elif event == "MESSAGE_DELETE":
-            await self._on_fluxer_message_delete(data)
-        elif event == "MESSAGE_DELETE_BULK":
-            for mid in data.get("ids") or []:
-                await self._on_fluxer_message_delete({"id": mid, "channel_id": data.get("channel_id")})
-        elif event == "TYPING_START":
-            await self._on_fluxer_typing(data)
-        elif event in ("CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"):
-            if str(data.get("guild_id")) == str(config.FLUXER_GUILD_ID):
-                self._resync.set()
-
     @staticmethod
-    def _fluxer_reply_quote(data: dict[str, Any]) -> str:
+    def _fluxer_body(data: dict[str, Any]) -> str:
+        quote = ""
         ref = data.get("referenced_message")
-        if not isinstance(ref, dict):
-            return ""
-        ref_author = ref.get("author") or {}
-        ref_name = ref_author.get("global_name") or ref_author.get("username") or "Unknown"
-        return _format_reply_quote(ref_name, ref.get("content") or "")
+        if isinstance(ref, dict):
+            ref_author = ref.get("author") or {}
+            quote = _quote(
+                ref_author.get("global_name") or ref_author.get("username") or "Unknown",
+                _plain(ref.get("content") or "", ref.get("mentions")),
+            )
+        return _compose(
+            _plain(data.get("content") or "", data.get("mentions")),
+            urls=[a["url"] for a in data.get("attachments") or [] if a.get("url")],
+            quote=quote,
+        )
 
-    async def _on_fluxer_message(self, data: dict[str, Any]) -> None:
-        guild_id = data.get("guild_id")
-        if guild_id is not None and str(guild_id) != str(config.FLUXER_GUILD_ID):
-            return
-        try:
-            channel_id = int(data.get("channel_id"))
-        except (TypeError, ValueError):
-            return
-        link = self._by_fluxer.get(channel_id)
-        if link is None:
-            return
-
+    def _from_bridge(self, data: dict[str, Any]) -> bool:
+        """True for messages written by a bot, a webhook, or the bridge itself."""
         author = data.get("author") or {}
         author_id = str(author.get("id") or "")
-        if data.get("webhook_id") or author.get("bot"):
-            return
-        if self.gateway and author_id and author_id == self.gateway.user_id:
-            return
-        if author_id in self._webhook_ids:
-            return
-        if data.get("type", 0) not in (0, 19):
-            return
-
-        source_msg_id = str(data.get("id") or "")
-        name = author.get("global_name") or author.get("username") or "Unknown"
-        avatar_hash = author.get("avatar")
-        avatar_url = None
-        if avatar_hash and author_id:
-            avatar_url = config.FLUXER_AVATAR_URL_TEMPLATE.format(
-                user_id=author_id, avatar=avatar_hash
-            )
-
-        payloads = build_payloads(
-            content=data.get("content") or "",
-            attachment_urls=[a["url"] for a in (data.get("attachments") or []) if a.get("url")],
-            username=name,
-            avatar_url=avatar_url,
-            reply_quote=self._fluxer_reply_quote(data),
-        )
-        self._enqueue(
-            self._to_discord,
-            "f2d",
-            source_msg_id,
-            link.discord_channel_id,
-            link.discord_webhook_url,
-            payloads,
-            "Discord",
+        return bool(
+            data.get("webhook_id")
+            or author.get("bot")
+            or author_id in self._webhook_ids
+            or (self.gateway and author_id == self.gateway.user_id)
         )
 
-    async def _on_fluxer_message_edit(self, data: dict[str, Any]) -> None:
-        source_msg_id = str(data.get("id") or "")
-        if not source_msg_id or "content" not in data:
+    async def _on_fluxer_dispatch(self, event: str, data: dict[str, Any]) -> None:
+        if event in ("CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"):
+            if str(data.get("guild_id")) == str(config.FLUXER_GUILD_ID):
+                self._resync.set()
             return
-        mapped = await self.bot.db.get_bridge_message("f2d", source_msg_id)
-        if not mapped:
-            return
-        discord_channel_id, target_ids = mapped
-        link = self.links.get(discord_channel_id)
+        link = self._by_fluxer.get(_to_int(data.get("channel_id")) or 0)
         if link is None:
             return
 
-        body = (data.get("content") or "").strip()
-        attachments = data.get("attachments") or []
-        if attachments:
-            urls = "\n".join(a["url"] for a in attachments if a.get("url"))
-            if urls:
-                body = (body + "\n" if body else "") + urls
-        quote = self._fluxer_reply_quote(data)
-        if quote:
-            body = quote + body
+        if event == "MESSAGE_CREATE":
+            source_id = str(data.get("id") or "")
+            if source_id and data.get("type", 0) in (0, 19) and not self._from_bridge(data):
+                body = self._fluxer_body(data)
+                if body:
+                    author = data.get("author") or {}
+                    avatar = author.get("avatar")
+                    avatar_url = (
+                        config.FLUXER_AVATAR_URL_TEMPLATE.format(user_id=author.get("id"), avatar=avatar)
+                        if avatar and author.get("id")
+                        else None
+                    )
+                    name = author.get("global_name") or author.get("username") or "Unknown"
+                    self._submit(Job("send", F2D, link, [source_id], body, name, avatar_url))
 
-        pieces = _chunk(body)
-        for idx, target_id in enumerate(target_ids):
-            if idx < len(pieces):
-                await self._edit_webhook_message(
-                    link.discord_webhook_url, target_id, pieces[idx], "Discord"
-                )
-            else:
-                await self._delete_webhook_message(link.discord_webhook_url, target_id, "Discord")
+        elif event == "MESSAGE_UPDATE":
+            source_id = str(data.get("id") or "")
+            # Skip link-preview updates (no edited_timestamp) and our own webhook messages.
+            if not source_id or data.get("webhook_id") or not data.get("edited_timestamp"):
+                return
+            if "content" not in data or not await self._is_tracked(F2D, source_id):
+                return
+            if "author" not in data:
+                # Updates may carry only the changed fields; fetch the full message so the reply
+                # quote and attachment links aren't lost from the edited copy.
+                try:
+                    data = await self._fx(
+                        "GET", f"/v1/channels/{link.fluxer_channel_id}/messages/{source_id}", quiet=True
+                    )
+                except FluxerAPIError:
+                    pass
+            body = self._fluxer_body(data)
+            if body:
+                self._submit(Job("edit", F2D, link, [source_id], body))
 
-    async def _on_fluxer_message_delete(self, data: dict[str, Any]) -> None:
-        source_msg_id = str(data.get("id") or "")
-        if not source_msg_id:
-            return
-        mapped = await self.bot.db.get_bridge_message("f2d", source_msg_id)
-        if not mapped:
-            return
-        discord_channel_id, target_ids = mapped
-        link = self.links.get(discord_channel_id)
-        if link is not None:
-            for target_id in target_ids:
-                await self._delete_webhook_message(link.discord_webhook_url, target_id, "Discord")
-        await self.bot.db.delete_bridge_message("f2d", source_msg_id)
+        elif event == "MESSAGE_DELETE":
+            if data.get("id"):
+                self._submit(Job("delete", F2D, link, [str(data["id"])]))
 
-    async def _on_fluxer_typing(self, data: dict[str, Any]) -> None:
-        user_id = str(data.get("user_id") or "")
-        if self.gateway and user_id == self.gateway.user_id:
-            return
-        if user_id in self._webhook_ids:
-            return
-        member = data.get("member") or {}
-        if (member.get("user") or {}).get("bot"):
-            return
-        try:
-            f_channel_id = int(data.get("channel_id"))
-        except (TypeError, ValueError):
-            return
-        link = self._by_fluxer.get(f_channel_id)
-        if link is None:
-            return
+        elif event == "MESSAGE_DELETE_BULK":
+            if data.get("ids"):
+                self._submit(Job("delete", F2D, link, [str(i) for i in data["ids"]]))
 
-        now = time.monotonic()
-        if now - self._f2d_typing.get(link.discord_channel_id, 0.0) < TYPING_COOLDOWN:
-            return
-        self._f2d_typing[link.discord_channel_id] = now
-
-        d_channel = self.bot.get_channel(link.discord_channel_id)
-        if isinstance(d_channel, discord.TextChannel):
+        elif event == "TYPING_START":
+            user_id = str(data.get("user_id") or "")
+            is_bot = ((data.get("member") or {}).get("user") or {}).get("bot")
+            ours = user_id in self._webhook_ids or (self.gateway and user_id == self.gateway.user_id)
+            if is_bot or ours or not self._typing_ready(F2D, link.discord_channel_id):
+                return
             try:
-                await d_channel.trigger_typing()
+                await self.bot.http.send_typing(link.discord_channel_id)
             except discord.HTTPException:
                 pass
 
     # ---------------------------------------------------------------- commands
+    # Who may use these is controlled in Discord: Server Settings -> Integrations.
     @app_commands.command(name="bridge_sync", description="Re-scan channels and link any new ones now.")
     @app_commands.guild_only()
     @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
     async def bridge_sync(self, interaction: discord.Interaction) -> None:
         if not self.enabled:
             await interaction.response.send_message("The bridge isn't configured.", ephemeral=True)
@@ -1104,7 +978,6 @@ class Bridge(commands.Cog):
     @app_commands.command(name="bridge_status", description="List the bridged channels.")
     @app_commands.guild_only()
     @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
     async def bridge_status(self, interaction: discord.Interaction) -> None:
         if not self.enabled:
             await interaction.response.send_message("The bridge isn't configured.", ephemeral=True)
@@ -1112,7 +985,7 @@ class Bridge(commands.Cog):
         if not self.links:
             await interaction.response.send_message("No channels are bridged yet.", ephemeral=True)
             return
-        lines = [f"<#{l.discord_channel_id}>  ↔  Fluxer `#{l.name}`" for l in self.links.values()]
+        lines = [f"<#{link.discord_channel_id}>  ↔  Fluxer `#{link.name}`" for link in self.links.values()]
         text = f"**{len(lines)} bridged channel(s)**\n" + "\n".join(lines)
         if len(text) > 1900:
             text = text[:1900].rsplit("\n", 1)[0] + "\n…"

@@ -53,10 +53,6 @@ GUILD_ID = _int("GUILD_ID")
 # ---- Welcome ----
 AUTO_ROLE_ID = _int("AUTO_ROLE_ID")
 WELCOME_CHANNEL_ID = _int("WELCOME_CHANNEL_ID")
-WELCOME_MESSAGE = _str(
-    "WELCOME_MESSAGE",
-    "Welcome to **{server}**, {user}!\\nYou are member #{count}.",
-).replace("\\n", "\n")
 
 # ---- Leveling ----
 LEVEL_ROLE_REWARDS = _reward_map("LEVEL_ROLE_REWARDS")
@@ -76,8 +72,7 @@ BRIDGE_EXCLUDE_CHANNELS = {
 }
 BRIDGE_SYNC_INTERVAL_SECONDS = max(60, _int("BRIDGE_SYNC_INTERVAL_SECONDS", 600))
 FLUXER_API_BASE = _str("FLUXER_API_BASE", "https://api.fluxer.app").rstrip("/")
-FLUXER_GATEWAY_URL = _str("FLUXER_GATEWAY_URL")
-FLUXER_INTENTS = _int("FLUXER_INTENTS", 33281)
+FLUXER_INTENTS = _int("FLUXER_INTENTS", 0)
 FLUXER_AVATAR_URL_TEMPLATE = _str(
     "FLUXER_AVATAR_URL_TEMPLATE",
     "https://fluxerusercontent.com/avatars/{user_id}/{avatar}.png",

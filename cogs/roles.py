@@ -85,7 +85,6 @@ class Roles(commands.Cog):
     @app_commands.command(name="setup_roles", description="Post a self-assignable role panel.")
     @app_commands.guild_only()
     @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(
         role1="First role",
         role2="Second role",
@@ -159,7 +158,6 @@ class Roles(commands.Cog):
     )
 
     @reactionrole.command(name="add", description="Make a reaction on a message grant a role.")
-    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(
         message_id="ID of the target message",
         emoji="Emoji to react with",
@@ -209,7 +207,6 @@ class Roles(commands.Cog):
         )
 
     @reactionrole.command(name="remove", description="Remove a reaction-role mapping.")
-    @app_commands.checks.has_permissions(administrator=True)
     @app_commands.describe(message_id="ID of the message", emoji="Emoji of the mapping")
     async def reactionrole_remove(
         self, interaction: discord.Interaction, message_id: str, emoji: str
