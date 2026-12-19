@@ -11,6 +11,7 @@ from discord.ext import commands
 
 import config
 from database import Database
+from fluxer import FluxerClient
 
 log = logging.getLogger("bot")
 
@@ -20,6 +21,8 @@ EXTENSIONS = (
     "cogs.leveling",
     "cogs.embeds",
     "cogs.bridge",
+    "cogs.fluxer_bot",
+    "cogs.status",
 )
 
 
@@ -36,6 +39,12 @@ class MyBot(commands.Bot):
             ),
         )
         self.db = Database(config.DATABASE_PATH)
+        # One Fluxer connection shared by the bridge and the Fluxer-side bot features.
+        self.fluxer: FluxerClient | None = (
+            FluxerClient(config.FLUXER_BOT_TOKEN, config.FLUXER_API_BASE, config.FLUXER_INTENTS)
+            if config.FLUXER_BOT_TOKEN
+            else None
+        )
         self.tree.on_error = self.on_app_command_error
 
     async def setup_hook(self) -> None:
@@ -52,6 +61,9 @@ class MyBot(commands.Bot):
         else:
             synced = await self.tree.sync()
             log.info("Synced %d global commands", len(synced))
+
+        if self.fluxer is not None:
+            await self.fluxer.start()  # after the cogs registered their listeners
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s)", self.user, self.user.id if self.user else "?")
@@ -76,7 +88,9 @@ class MyBot(commands.Bot):
 
     async def close(self) -> None:
         log.info("Shutting down...")
-        await super().close()  # unloads cogs (bridge sessions are closed there)
+        await super().close()  # unloads cogs
+        if self.fluxer is not None:
+            await self.fluxer.close()
         await self.db.close()
 
 

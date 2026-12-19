@@ -7,10 +7,10 @@ import discord
 from discord.ext import commands
 
 import config
+import info
+from cards import welcome_card
 
 log = logging.getLogger(__name__)
-
-DARK = discord.Colour(0x2B2D31)
 
 
 class Welcome(commands.Cog):
@@ -44,21 +44,21 @@ class Welcome(commands.Cog):
             log.warning("WELCOME_CHANNEL_ID %s is not a valid channel", config.WELCOME_CHANNEL_ID)
             return
 
-        embed = discord.Embed(
-            description=(
-                f"### Welcome, {member.mention}!\n"
-                "Hope you enjoy your time here. Grab your roles and enjoy."
-            ),
-            colour=DARK,
-            timestamp=discord.utils.utcnow(),
+        finfo = await info.fluxer_info(self.bot)
+        counts = {
+            "Discord": guild.member_count or len(guild.members),
+            "Fluxer": finfo["members"] if finfo else None,
+        }
+        card = welcome_card(
+            platform="Discord",
+            mention=member.mention,
+            avatar_url=member.display_avatar.url,
+            member_number=counts["Discord"],
+            counts=counts,
+            server=guild.name,
+            server_icon=guild.icon.url if guild.icon else None,
         )
-        embed.set_thumbnail(url=member.display_avatar.url)
-        embed.add_field(
-            name="Member count",
-            value=f"{guild.member_count or len(guild.members):,}",
-            inline=True,
-        )
-        embed.set_footer(text=guild.name, icon_url=guild.icon.url if guild.icon else None)
+        embed = discord.Embed.from_dict(card)
 
         try:
             await channel.send(embed=embed)

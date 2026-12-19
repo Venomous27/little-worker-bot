@@ -73,6 +73,13 @@ BRIDGE_EXCLUDE_CHANNELS = {
 BRIDGE_SYNC_INTERVAL_SECONDS = max(60, _int("BRIDGE_SYNC_INTERVAL_SECONDS", 600))
 FLUXER_API_BASE = _str("FLUXER_API_BASE", "https://api.fluxer.app").rstrip("/")
 FLUXER_INTENTS = _int("FLUXER_INTENTS", 0)
+
+# ---- Bot features on Fluxer (welcome, leveling, ! commands) ----
+FLUXER_PREFIX = _str("FLUXER_PREFIX", "!")
+FLUXER_AUTO_ROLE_ID = _int("FLUXER_AUTO_ROLE_ID")
+# Optional. Default: the Fluxer channel that is bridged to the Discord welcome channel.
+FLUXER_WELCOME_CHANNEL_ID = _int("FLUXER_WELCOME_CHANNEL_ID")
+FLUXER_LEVEL_ROLE_REWARDS = _reward_map("FLUXER_LEVEL_ROLE_REWARDS")
 FLUXER_AVATAR_URL_TEMPLATE = _str(
     "FLUXER_AVATAR_URL_TEMPLATE",
     "https://fluxerusercontent.com/avatars/{user_id}/{avatar}.png",
